@@ -156,7 +156,15 @@ struct ControllerContext {
   int32_t rightEdge = 0;
 
   int32_t tunedCycle = 16683350; // 59.94hz. When we hit STABLE, we'll replace this.
+
+  uint64_t lastAutoRescan = 0; // Last time we forced an LED re-scan because the controller lost tracking.
 };
+
+// Auto re-scan: when a calibrated controller loses optical tracking with its LED timing slightly off,
+// Sony's driver waits a fixed ~14.8 seconds before restarting the LED search (PRESCAN). Logs show the
+// controller recovers within ~50 ms of that PRESCAN. We send the same PRESCAN ourselves after a short delay.
+static constexpr uint64_t k_autoRescanAfterUs = 1000000;   // No tracking for 1 s -> re-scan
+static constexpr uint64_t k_autoRescanCooldownUs = 3000000; // At most one forced re-scan per 3 s per controller
 static ControllerContext controllerCtx[2];
 
 uint32_t libpad_hostToDeviceHook(LibpadTimeSync *timeSync, uint32_t host, uint32_t *outDevice) {
@@ -520,6 +528,25 @@ void libpad_SetSyncLedBaseTimeHook(LibpadTimeSync *timeSync, LibpadLedSync *ledS
       Util::DriverLog("[{}] Reset latency calibration due to controller not tracking. {}", controllerChar,
                       static_cast<int64_t>(GetHostTimestamp() - lastTrackedTimestamp));
       resetCalibration();
+    }
+  }
+
+  static const bool autoRescanEnabled = DriverSettings::GetBool(STEAMVR_SETTINGS_AUTO_RESCAN, SETTING_AUTO_RESCAN_DEFAULT_VALUE);
+  if (autoRescanEnabled && ctx.state == CalibrationState::Idle && latencyOffset >= 0 && senseController.IsConnected() && !isTracking &&
+      lastTrackedTimestamp != 0) {
+    uint64_t now = GetHostTimestamp();
+    if (now > lastTrackedTimestamp && now - lastTrackedTimestamp > k_autoRescanAfterUs && now - ctx.lastAutoRescan > k_autoRescanCooldownUs) {
+      LedCommand command = {};
+      command.type = CommandType::SET_SYNC_PHASE;
+      command.payload.syncPhase.phase = PRESCAN;
+      command.payload.syncPhase.period = k_prescanPhasePeriod;
+      memset(command.payload.syncPhase.leds, 0xFF, sizeof(command.payload.syncPhase.leds));
+
+      libpad_SetSyncLedCommand(timeSync, ledSync, &command,
+                               sizeof(command.type) + sizeof(command.payload.syncPhase) - sizeof(command.payload.syncPhase.frameCycle), timeSync->isLeft);
+
+      ctx.lastAutoRescan = now;
+      Util::DriverLog("[{}] Auto re-scan: no tracking for {} ms, restarting LED search.", controllerChar, (now - lastTrackedTimestamp) / 1000);
     }
   }
 
